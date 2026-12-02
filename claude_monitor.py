@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
-Claude Usage Monitor v1.4.0
+Claude Usage Monitor v1.4.1
 Windows 11 System Tray - Claude + Codex + OpenCode Go + Antigravity quota tracker
 """
 
-__version__ = "1.4.0"
+__version__ = "1.4.1"
 
 import sys
 import os
@@ -561,6 +561,8 @@ class ClaudeMonitor:
             "no_response": "Antigravity yerel dil sunucusuna erişilemiyor.",
             "invalid_response": "Antigravity kota yanıtı beklenen biçimde değil.",
             "empty_rate_limits": "Antigravity kota penceresi bulunamadı.",
+            "unauthenticated": "agy CLI oturumu kapalı; giriş yapıldığında kota okunur.",
+            "timeout": "Antigravity kota sorgusu zaman aşımına uğradı.",
         }
         err = (raw or {}).get("_error")
         parsed = AntigravityUsage.parse(raw)
@@ -737,7 +739,7 @@ class ClaudeMonitor:
             bg=BG, fg=FG, selectcolor=BG2, activebackground=BG, activeforeground=FG,
             font=("Segoe UI", 10), cursor="hand2"
         ).pack(anchor="w")
-        label(frame, "Antigravity IDE açıkken yerel dil sunucusundan (127.0.0.1) okunur.",
+        label(frame, "Öncelik agy CLI (IDE kapalıyken de okunur); yedek yerel dil sunucusu.",
               size=8, color=FG2)
         label(frame, "Daemon dizini (boş = ~/.gemini/antigravity/daemon):", size=9)
         ag_dir_var = tk.StringVar(value=self.config.get("antigravity_daemon_dir", ""))

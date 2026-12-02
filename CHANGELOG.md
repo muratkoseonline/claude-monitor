@@ -2,6 +2,12 @@
 
 All notable changes to Claude Monitor are documented in this file.
 
+## [v1.4.1] - 2026-12-03
+
+### Changed
+- **Antigravity quota tracking without IDE** (`antigravity_usage.py`): uses short-lived `agy usage --json` subprocess as primary source (works with Antigravity IDE closed) and falls back to the local IDE language server RPC (`127.0.0.1`) when needed.
+- Added `snake_case`/`camelCase` normalization, 1970 epoch reset protection, full-100%-without-reset guard, `unauthenticated`/`timeout` error states, and unit tests (`tests/test_antigravity_usage.py`).
+
 ## [v1.4.0] - 2026-11-24
 
 ### Added

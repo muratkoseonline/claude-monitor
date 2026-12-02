@@ -103,7 +103,8 @@ class AntigravityUsageTests(unittest.TestCase):
 
         logs = []
         reader = AntigravityUsage(daemon_dir=str(self.daemon_dir), log=logs.append, poster=poster)
-        raw = reader.fetch()
+        with patch.object(AntigravityUsage, "_probe_cli", side_effect=FileNotFoundError("agy_cli_not_found")):
+            raw = reader.fetch()
         self.assertEqual(calls, [50002, 50001])
         self.assertNotIn("_error", raw)
         joined_logs = "\n".join(logs)
@@ -114,7 +115,8 @@ class AntigravityUsageTests(unittest.TestCase):
             raise ConnectionRefusedError("closed")
 
         reader2 = AntigravityUsage(daemon_dir=str(self.daemon_dir), poster=all_closed)
-        self.assertEqual(reader2.fetch(), {"_error": "ide_closed"})
+        with patch.object(AntigravityUsage, "_probe_cli", side_effect=FileNotFoundError("agy_cli_not_found")):
+            self.assertEqual(reader2.fetch(), {"_error": "ide_closed"})
 
     def test_fetch_maps_http_and_json_errors(self):
         self._write_hub("hub_1.json", {"httpPort": 50010, "csrfToken": "tok"})
@@ -123,13 +125,15 @@ class AntigravityUsageTests(unittest.TestCase):
             raise urllib.error.HTTPError("http://127.0.0.1:50010", 500, "err", {}, None)
 
         reader = AntigravityUsage(daemon_dir=str(self.daemon_dir), poster=http_err)
-        self.assertEqual(reader.fetch(), {"_error": "no_response"})
+        with patch.object(AntigravityUsage, "_probe_cli", side_effect=FileNotFoundError("agy_cli_not_found")):
+            self.assertEqual(reader.fetch(), {"_error": "no_response"})
 
         def bad_json(port, csrf, timeout):
             raise ValueError("bad json")
 
         reader2 = AntigravityUsage(daemon_dir=str(self.daemon_dir), poster=bad_json)
-        self.assertEqual(reader2.fetch(), {"_error": "invalid_response"})
+        with patch.object(AntigravityUsage, "_probe_cli", side_effect=FileNotFoundError("agy_cli_not_found")):
+            self.assertEqual(reader2.fetch(), {"_error": "invalid_response"})
 
     def test_post_status_uses_loopback_and_disables_proxy(self):
         captured = []
@@ -190,6 +194,74 @@ class AntigravityUsageTests(unittest.TestCase):
     def test_parse_rejects_missing_target_group_or_error_payload(self):
         self.assertIsNone(AntigravityUsage.parse({"_error": "ide_closed"}))
         self.assertIsNone(AntigravityUsage.parse({"summary": {"response": {"groups": []}}}))
+
+    def test_fetch_uses_cli_primary_and_parses_snake_case_and_1970_reset(self):
+        cli_payload = {
+            "status": "SUCCESS",
+            "response": "raw cli text should not appear",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "description": "Models within this group: Gemini 4 Neon, Gemini 4 Hydrogen",
+                            "buckets": [
+                                {"window": "weekly", "remaining_fraction": 0.725, "reset_time": "2026-12-08T11:10:24Z"},
+                                {"window": "5h", "remaining_fraction": 0.96, "reset_time": "1970-01-01T00:00:00Z"},
+                            ],
+                        },
+                    ],
+                },
+            },
+        }
+        reader = AntigravityUsage(daemon_dir=str(self.daemon_dir))
+        with patch.object(AntigravityUsage, "_probe_cli", return_value=cli_payload):
+            raw = reader.fetch()
+        parsed = AntigravityUsage.parse(raw)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["source"], "agy CLI")
+        self.assertEqual(parsed["five_hour_pct"], 4.0)
+        self.assertIsNone(parsed["five_hour_reset"])
+        self.assertEqual(parsed["seven_day_pct"], 27.5)
+        self.assertEqual(parsed["seven_day_reset"], "2026-12-08T11:10:24+00:00")
+        self.assertNotIn("raw cli text", json.dumps(parsed))
+
+    def test_fetch_cli_timeout_falls_back_to_hub_and_unauthenticated_error(self):
+        self._write_hub("hub_1.json", {"httpPort": 50020, "csrfToken": "tok"})
+        reader = AntigravityUsage(daemon_dir=str(self.daemon_dir), poster=lambda p, c, t: sample_raw())
+        with patch.object(AntigravityUsage, "_probe_cli", side_effect=TimeoutError("agy_usage_timeout")):
+            raw = reader.fetch()
+        parsed = AntigravityUsage.parse(raw)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["source"], "Antigravity yerel dil sunucusu")
+
+        reader_no_hub = AntigravityUsage(daemon_dir=str(self.daemon_dir / "missing"))
+        with patch.object(AntigravityUsage, "_probe_cli", side_effect=PermissionError("unauthenticated")):
+            self.assertEqual(reader_no_hub.fetch(), {"_error": "unauthenticated"})
+        with patch.object(AntigravityUsage, "_probe_cli", side_effect=TimeoutError("agy_usage_timeout")):
+            self.assertEqual(reader_no_hub.fetch(), {"_error": "timeout"})
+
+    def test_parse_rejects_all_full_buckets_without_reset(self):
+        payload = {
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "description": "Models within this group: Gemini 4 Hydrogen",
+                            "buckets": [
+                                {"window": "weekly", "remaining_fraction": 1.0, "reset_time": "1970-01-01T00:00:00Z"},
+                                {"window": "5h", "remaining_fraction": 1.0, "reset_time": ""},
+                            ],
+                        },
+                    ],
+                },
+            },
+        }
+        self.assertIsNone(AntigravityUsage.parse(payload))
 
 
 if __name__ == "__main__":

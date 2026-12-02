@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Read-only Antigravity (Google) quota reader via local language server.
+"""Read-only Antigravity (Google) quota reader (`agy usage --json` primary, local language server fallback).
 
-Antigravity IDE/desktop writes `~/.gemini/antigravity/daemon/hub_<port>.json`
-with its local loopback HTTP port and CSRF token. This module queries
-`RetrieveUserQuotaSummary` and `GetUserStatus` on 127.0.0.1 only (system proxy
-disabled). CSRF tokens, e-mail addresses, and user names are never logged,
+Primary source: short-lived `agy usage --json` subprocess (works without keeping Antigravity IDE open).
+Secondary source: Antigravity IDE's `~/.gemini/antigravity/daemon/hub_<port>.json` loopback HTTP RPC
+(`RetrieveUserQuotaSummary` and `GetUserStatus` on 127.0.0.1 only, system proxy disabled).
+CSRF tokens, e-mail addresses, raw CLI response text, and user names are never logged,
 cached to disk, or returned.
 """
 
@@ -12,6 +12,9 @@ import json
 import math
 import os
 import re
+import shutil
+import subprocess
+import threading
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
@@ -22,10 +25,12 @@ DEFAULT_DAEMON_DIR = os.path.join(
 )
 RPC_BASE = "/exa.language_server_pb.LanguageServerService"
 DEFAULT_TIMEOUT = 6.0
+DEFAULT_CLI_TIMEOUT = 20.0
 MAX_HUB_CANDIDATES = 4
 MAX_HUB_FILE_BYTES = 4096
 TARGET_MODEL_HINTS = ("hydrogen", "flash")
 _MODELS_RE = re.compile(r"Models within this group:\s*(.+)$", re.IGNORECASE)
+_CLI_LOCK = threading.Lock()
 
 
 def _parse_iso_utc(value):
@@ -35,8 +40,11 @@ def _parse_iso_utc(value):
         dt = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
         if dt.tzinfo is None or dt.utcoffset() is None:
             return None
-        return dt.astimezone(timezone.utc).isoformat()
-    except (TypeError, ValueError):
+        utc_dt = dt.astimezone(timezone.utc)
+        if utc_dt.year <= 1970 or utc_dt.timestamp() <= 0:
+            return None
+        return utc_dt.isoformat()
+    except (TypeError, ValueError, OSError, OverflowError):
         return None
 
 
@@ -53,15 +61,22 @@ def _pick_group(groups):
     for group in groups:
         if not isinstance(group, dict):
             continue
-        text = f"{group.get('displayName') or ''} {group.get('description') or ''}".lower()
+        text = f"{group.get('name') or ''} {group.get('displayName') or ''} {group.get('description') or ''}".lower()
         if any(hint in text for hint in TARGET_MODEL_HINTS):
             return group
     return None
 
 
+def _bucket_reset_raw(bucket):
+    val = bucket.get("resetTime")
+    return val if val is not None else bucket.get("reset_time")
+
+
 def _remaining_fraction(bucket):
     frac = bucket.get("remainingFraction")
-    if frac is None and bucket.get("resetTime"):
+    if frac is None:
+        frac = bucket.get("remaining_fraction")
+    if frac is None and _bucket_reset_raw(bucket):
         # Proto JSON omits zero-valued scalar fields.
         frac = 0.0
     if isinstance(frac, bool) or not isinstance(frac, (int, float)):
@@ -71,12 +86,49 @@ def _remaining_fraction(bucket):
     return max(0.0, min(1.0, float(frac)))
 
 
+def _kill_process_tree(proc):
+    if proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+        proc.wait(timeout=2)
+        return
+    except Exception:
+        pass
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+            )
+            return
+        except Exception:
+            pass
+    try:
+        proc.kill()
+        proc.wait(timeout=2)
+    except Exception:
+        pass
+
+
 class AntigravityUsage:
-    def __init__(self, daemon_dir=None, log=None, timeout=DEFAULT_TIMEOUT, poster=None):
+    def __init__(
+        self,
+        daemon_dir=None,
+        log=None,
+        timeout=DEFAULT_TIMEOUT,
+        poster=None,
+        cli_timeout=DEFAULT_CLI_TIMEOUT,
+        executable=None,
+    ):
         self.daemon_dir = daemon_dir or DEFAULT_DAEMON_DIR
         self._log = log or (lambda message: None)
         self.timeout = float(timeout)
+        self.cli_timeout = float(cli_timeout)
         self._poster = poster
+        self._executable = executable
 
     def _read_hub_candidates(self):
         """Return newest-first hub entries with valid loopback port and CSRF token."""
@@ -145,11 +197,70 @@ class AntigravityUsage:
             status = None
         return {"summary": summary, "status": status}
 
+    @staticmethod
+    def _probe_cli(timeout, executable=None):
+        exe = executable or shutil.which("agy")
+        if not exe:
+            raise FileNotFoundError("agy_cli_not_found")
+
+        with _CLI_LOCK:
+            proc = subprocess.Popen(
+                [exe, "usage", "--json"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            try:
+                try:
+                    stdout, stderr = proc.communicate(timeout=timeout)
+                except subprocess.TimeoutExpired as exc:
+                    raise TimeoutError("agy_usage_timeout") from exc
+
+                combined = f"{stdout}\n{stderr}".lower()
+                if "sign in" in combined or "not logged into" in combined:
+                    raise PermissionError("unauthenticated")
+                if proc.returncode != 0:
+                    raise RuntimeError(f"exit_{proc.returncode}")
+
+                raw = stdout.strip()
+                if not raw:
+                    raise ValueError("empty_cli_output")
+                payload = json.loads(raw)
+                if not isinstance(payload, dict):
+                    raise ValueError("invalid_response")
+                status = payload.get("status")
+                if status is not None and status != "SUCCESS":
+                    raise RuntimeError("agy_cli_status_error")
+                return payload
+            finally:
+                _kill_process_tree(proc)
+
     def fetch(self):
-        """Query the local Antigravity language server; return raw dict or {'_error': ...}."""
+        """Query `agy usage --json` first, then fall back to local IDE language server."""
+        cli_error = None
+        try:
+            cli_data = self._probe_cli(self.cli_timeout, self._executable)
+            if isinstance(cli_data, dict) and self.parse(cli_data) is not None:
+                self._log("Antigravity kota agy CLI uzerinden alindi")
+                return cli_data
+            if isinstance(cli_data, dict):
+                cli_error = "invalid_response"
+        except FileNotFoundError:
+            cli_error = None
+        except PermissionError:
+            cli_error = "unauthenticated"
+        except TimeoutError:
+            cli_error = "timeout"
+            self._log("Antigravity agy CLI zaman asimi; yerel sunucu deneniyor")
+        except (OSError, ValueError, RuntimeError):
+            cli_error = "invalid_response"
+
         candidates = self._read_hub_candidates()
         if not candidates:
-            return {"_error": "ide_closed"}
+            return {"_error": cli_error or "ide_closed"}
         poster = self._poster or self._post_status
         saw_http_error = False
         saw_invalid_json = False
@@ -174,17 +285,26 @@ class AntigravityUsage:
             return {"_error": "invalid_response"}
         if saw_http_error:
             return {"_error": "no_response"}
-        return {"_error": "ide_closed"}
+        return {"_error": cli_error or "ide_closed"}
 
     @staticmethod
     def parse(data):
-        """Normalize raw {'summary': ..., 'status': ...} into monitor quota fields."""
+        """Normalize `agy usage --json` or hub RPC {'summary': ..., 'status': ...} into monitor quota fields."""
         if not isinstance(data, dict) or data.get("_error"):
             return None
 
-        summary = data.get("summary")
-        response = summary.get("response") if isinstance(summary, dict) else None
-        group = _pick_group(response.get("groups") if isinstance(response, dict) else None)
+        cmd = data.get("command")
+        if isinstance(cmd, dict):
+            cmd_data = cmd.get("data")
+            groups = cmd_data.get("groups") if isinstance(cmd_data, dict) else None
+            source_label = "agy CLI"
+        else:
+            summary = data.get("summary")
+            response = summary.get("response") if isinstance(summary, dict) else None
+            groups = response.get("groups") if isinstance(response, dict) else None
+            source_label = "Antigravity yerel dil sunucusu"
+
+        group = _pick_group(groups)
         if group is None:
             return None
 
@@ -193,6 +313,8 @@ class AntigravityUsage:
         five_hour_reset = None
         seven_day_pct = None
         seven_day_reset = None
+        seen_count = 0
+        full_no_reset_count = 0
 
         for window_key in ("5h", "weekly"):
             bucket = next(
@@ -204,8 +326,11 @@ class AntigravityUsage:
             frac = _remaining_fraction(bucket)
             if frac is None:
                 continue
+            seen_count += 1
             used_pct = round((1.0 - frac) * 100.0, 1)
-            reset_iso = _parse_iso_utc(bucket.get("resetTime"))
+            reset_iso = _parse_iso_utc(_bucket_reset_raw(bucket))
+            if frac == 1.0 and reset_iso is None:
+                full_no_reset_count += 1
             if window_key == "5h":
                 five_hour_pct = used_pct
                 five_hour_reset = reset_iso
@@ -213,7 +338,7 @@ class AntigravityUsage:
                 seven_day_pct = used_pct
                 seven_day_reset = reset_iso
 
-        if five_hour_pct is None and seven_day_pct is None:
+        if seen_count == 0 or full_no_reset_count == seen_count:
             return None
 
         plan_type = ""
@@ -256,6 +381,7 @@ class AntigravityUsage:
             "credits_text": credits_text,
             "models": _group_models(group),
             "limit_reached": limit_reached,
+            "source": source_label,
         }
 
 

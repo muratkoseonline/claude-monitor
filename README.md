@@ -1,4 +1,4 @@
-# Claude Monitor (v1.4.0)
+# Claude Monitor (v1.4.1)
 
 Windows 11 system tray app that tracks your [Claude.ai](https://claude.ai), [Codex](https://chatgpt.com/codex) (ChatGPT), [OpenCode Go](https://opencode.ai/docs/go/), and [Antigravity](https://antigravity.google) (Google) usage quotas in real time.
 
