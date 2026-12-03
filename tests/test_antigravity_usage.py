@@ -263,6 +263,31 @@ class AntigravityUsageTests(unittest.TestCase):
         }
         self.assertIsNone(AntigravityUsage.parse(payload))
 
+    def test_probe_cli_passes_create_no_window_flag(self):
+        import subprocess
+
+        captured = {}
+
+        class FakeProc:
+            returncode = 0
+            pid = 88888
+
+            def communicate(self, timeout=None):
+                return json.dumps({"status": "SUCCESS", "command": {"name": "usage", "data": {"groups": []}}}), ""
+
+            def poll(self):
+                return 0
+
+        def fake_popen(cmd, **kwargs):
+            captured.update(kwargs)
+            return FakeProc()
+
+        with patch("antigravity_usage.subprocess.Popen", side_effect=fake_popen):
+            res = AntigravityUsage._probe_cli(timeout=5.0, executable="agy")
+
+        self.assertEqual(res["status"], "SUCCESS")
+        self.assertEqual(captured.get("creationflags"), getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
 
 if __name__ == "__main__":
     unittest.main()

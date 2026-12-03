@@ -31,6 +31,7 @@ MAX_HUB_FILE_BYTES = 4096
 TARGET_MODEL_HINTS = ("hydrogen", "flash")
 _MODELS_RE = re.compile(r"Models within this group:\s*(.+)$", re.IGNORECASE)
 _CLI_LOCK = threading.Lock()
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
 def _parse_iso_utc(value):
@@ -102,6 +103,7 @@ def _kill_process_tree(proc):
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 timeout=5,
+                creationflags=_NO_WINDOW,
             )
             return
         except Exception:
@@ -212,6 +214,7 @@ class AntigravityUsage:
                 text=True,
                 encoding="utf-8",
                 errors="replace",
+                creationflags=_NO_WINDOW,
             )
             try:
                 try:
